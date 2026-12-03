@@ -45,8 +45,14 @@ def _guard_declarations(source, task_id, assignment_id):
         item = coordination.assignment_deliverable(task, assignment_id)
     except (coordination.CoordinationError, OSError):
         return {'dependencies': None}  # Unknown declaration identity: no guard.
-    return {'dependencies': item.get('dependencies', []),
-            'checks': item.get('checks', [])}
+    dependencies = item.get('dependencies', [])
+    if isinstance(dependencies, list):
+        # Ordering edges have no path/command identity of their own. Keeping
+        # them here would make the preparation guard treat the declaration set
+        # as unknown and hide the real command/path inputs from its fingerprint.
+        dependencies = [entry for entry in dependencies
+                        if not coordination._is_deliverable_dependency(entry)]
+    return {'dependencies': dependencies, 'checks': item.get('checks', [])}
 
 
 @contextmanager
@@ -71,6 +77,8 @@ def _preparation_status(copy):
     """Record failure while holding the copy lock; preserve earlier attempts."""
     try:
         yield
+    except coordination.DependencyBlocked:
+        raise
     except BaseException as error:
         _mark_preparation_failed(copy, error)
         raise
@@ -78,6 +86,8 @@ def _preparation_status(copy):
 
 def _mark_preparation_failed(copy, error):
     # Preserve earlier execution results when an explicit resume probe fails.
+    if isinstance(error, coordination.DependencyBlocked):
+        return
     if (copy.metadata.get('status') == 'ready' or
             (copy.metadata.get('status') == 'succeeded' and
              copy.metadata.get('operation') == 'preparation')):
@@ -154,6 +164,8 @@ def run(args, policy: settings.Policy, api, copy=None) -> int:
         try:
             coordination.begin_launch_allocation(
                 source, coord_task, coord_assignment, reservation)
+        except coordination.DependencyBlocked:
+            raise
         except coordination.CoordinationError as error:
             raise api.WorkerError(error.code, str(error)) from None
 
@@ -243,6 +255,8 @@ def run(args, policy: settings.Policy, api, copy=None) -> int:
                     linked = coordination.validate_assignment_start(
                         copy.source, coord_task, coord_assignment,
                         explicit_workspace=copy if linked_correction else None)
+                except coordination.DependencyBlocked:
+                    raise
                 except coordination.CoordinationError as error:
                     raise api.WorkerError(error.code, str(error)) from None
                 if linked_correction and (linked is None or linked.id != copy.id):
@@ -494,6 +508,8 @@ def run(args, policy: settings.Policy, api, copy=None) -> int:
                     }), file=api.sys.stderr)
                     return code
                 except BaseException as error:
+                    if isinstance(error, coordination.DependencyBlocked):
+                        raise
                     code = 130 if isinstance(error, KeyboardInterrupt) else getattr(error, 'code', 71)
                     if isinstance(error, KeyboardInterrupt):
                         kind = 'cancelled'
@@ -531,6 +547,8 @@ def run(args, policy: settings.Policy, api, copy=None) -> int:
                           'Explicit recovery is required; no automatic implementation retry.', file=api.sys.stderr)
                     raise
     except BaseException as error:
+        if isinstance(error, coordination.DependencyBlocked):
+            raise api.WorkerError(error.code, str(error)) from None
         if copy is not None and copy._locked and not coord_started:
             _mark_preparation_failed(copy, error)
         if coord_task and not coord_started:

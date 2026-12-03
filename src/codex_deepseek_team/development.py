@@ -257,6 +257,20 @@ def write_launch(control: Path, binary: str, runtime: str, env: dict[str, str], 
     (control / 'launch.json').chmod(0o400)
 
 
+def _availability_script(target: verification.ExecutableTarget) -> str:
+    executable = target.executable
+    if '/' in executable:
+        path = executable
+        if not Path(path).is_absolute() and path.startswith('-'):
+            path = './' + path
+        lookup = 'test -f %s && test -x %s' % (shlex.quote(path), shlex.quote(path))
+    else:
+        lookup = 'command -v -- %s >/dev/null 2>&1' % shlex.quote(executable)
+    if target.directory is not None:
+        return 'cd -- %s && %s' % (shlex.quote(target.directory), lookup)
+    return lookup
+
+
 def missing_requirements(args: list[str], env: dict[str, str], item: dict) -> list[str]:
     """Check declared commands/paths from inside the actual sparse sandbox."""
     checks = []
@@ -272,12 +286,11 @@ def missing_requirements(args: list[str], env: dict[str, str], item: dict) -> li
                 checks.append(('path:' + value, 'test -e ' + shlex.quote(value)))
     for command in item.get('checks', []):
         try:
-            executable = verification.first_executable(command)
+            target = verification.executable_target(command)
         except verification.CheckCommandError as error:
             return ['check-command:empty' if error.reason in ('empty', 'assignment-only')
                     else 'check-command:invalid']
-        checks.append(('check-command:' + executable,
-                       'command -v -- ' + shlex.quote(executable) + ' >/dev/null 2>&1'))
+        checks.append(('check-command:' + target.executable, _availability_script(target)))
     missing = []
     for label, script in checks:
         try:

@@ -319,6 +319,30 @@ Access is independent of effort and history:
 
 Workers never commit, push, publish, deploy, touch production services or spawn further agents. Those remain coordinator actions.
 
+## Waiting for an accepted deliverable
+
+To plan an API contract, a client, and compatibility tests together, give both consumers
+the following dependency:
+
+```json
+{"dependencies": [{"kind": "deliverable", "value": "api-contract"}]}
+```
+
+The id refers to a deliverable in the same task and may appear later in the plan.
+Planning rejects unknown ids, self-references and cycles. A coordinator or native-agent
+result needs a current `accepted` outcome. A worker result needs an explicit
+`incorporated` or `reproduced` review.
+
+A worker launch waiting for acceptance exits with code `75`. Admission rechecks
+after a queue wait. Run `deepseek-team coordination status --task TASK_ID` to see
+which result is pending or stale. With `--json`, the top-level `blocked_by` map
+lists the prerequisite id and reason for each blocked consumer. Retry the launch
+once the prerequisite has current acceptance.
+
+The dependency controls launch order. Each assignment keeps its own scope and access.
+To supply an accepted file to a worker, use the committed task base or explicitly
+import the file into its workspace with `workspace import`.
+
 ## Asking for help in a session
 
 Once setup and attachment are done, you do not run workers by hand. Ask in your normal coordinator session, in plain language:

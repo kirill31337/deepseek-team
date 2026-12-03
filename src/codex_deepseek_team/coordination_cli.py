@@ -214,7 +214,7 @@ def main(argv):
         coordination.sync_routing_feedback(args.path, task['id'])
         coordination.sync_lessons_feedback(args.path, task['id'])
         if args.json:
-            print(json.dumps(task, indent=2))
+            print(json.dumps(coordination.status_payload(task), indent=2))
         else:
             print(coordination.summary(task))
             closed_draft = task.get('status') == 'closed' and coordination._unstarted_task(task)

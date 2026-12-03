@@ -18,19 +18,31 @@ keep running the original, unchanged command string.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from pathlib import PurePosixPath
 import re
 
 _NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 _WHITESPACE = ' \t\r\n'
 _ESCAPE = '\\'
 _ESCAPABLE_IN_DOUBLE_QUOTES = '"\\'
+_DYNAMIC = frozenset('$`*?[]{}~&|;<>()\0\r\n')
+
+
+@dataclass(frozen=True)
+class ExecutableTarget:
+    """An executable and the static working directory the check selects."""
+
+    executable: str
+    directory: str | None = None
 
 
 class CheckCommandError(ValueError):
     """A declared check command could not yield a first executable token.
 
-    ``reason`` is one of ``empty``, ``assignment-only`` or
-    ``malformed-quoting`` so callers can map the rejection to their own surface.
+    ``reason`` is one of ``empty``, ``assignment-only``, ``malformed-quoting``
+    or ``unsupported-shell`` so callers can map the rejection to their own
+    surface.
     """
 
     def __init__(self, reason: str, message: str) -> None:
@@ -38,7 +50,7 @@ class CheckCommandError(ValueError):
         self.reason = reason
 
 
-def _lex_words(command: str) -> list[tuple[str, tuple[bool, ...]]]:
+def _lex_words(command: str, *, split_and: bool = False) -> list[tuple[str, tuple[bool, ...]]]:
     """Split a command into words, keeping the quoting of every character.
 
     Each result pairs the decoded word with a flag per decoded character:
@@ -54,6 +66,10 @@ def _lex_words(command: str) -> list[tuple[str, tuple[bool, ...]]]:
     whitespace, single quotes are literal, a double-quoted backslash only
     escapes ``"`` and ``\\``, and a backslash outside quotes escapes the next
     character literally. Unbalanced quoting raises ``ValueError``.
+
+    With ``split_and`` the scanner also emits a standalone unquoted ``&&``
+    token, including when it touches adjacent words. Quoted or escaped ``&&``
+    stays part of its literal word.
     """
     words: list[tuple[str, tuple[bool, ...]]] = []
     characters: list[str] = []
@@ -107,6 +123,10 @@ def _lex_words(command: str) -> list[tuple[str, tuple[bool, ...]]]:
             quoted_boundary = False
             started = True
             index += 2
+        elif split_and and character == '&' and index + 1 < length and command[index + 1] == '&':
+            flush()
+            words.append(('&&', (False, False)))
+            index += 2
         else:
             characters.append(character)
             quoted.append(quoted_boundary)
@@ -130,6 +150,85 @@ def _is_assignment_prefix(value: str, quoted: tuple[bool, ...]) -> bool:
         if character == '=':
             return bool(_NAME.match(value[:index]))
     return False
+
+
+def _skip_assignment_prefixes(words: list[tuple[str, tuple[bool, ...]]],
+                              index: int) -> int:
+    """Advance past shared ``NAME=value`` assignment parsing."""
+    while index < len(words) and _is_assignment_prefix(*words[index]):
+        index += 1
+    return index
+
+
+def _static_directory(value: str, quoted: tuple[bool, ...]) -> bool:
+    """Accept only a literal relative directory safe to inspect without a shell.
+
+    Unquoted shell metacharacters are dynamic and rejected. Quoted or escaped
+    characters stay literal, except ``$`` and backticks, which can still expand
+    inside double quotes and are rejected conservatively.
+    """
+    if not value or value.startswith('-'):
+        return False
+    path = PurePosixPath(value)
+    if path.is_absolute() or '..' in path.parts:
+        return False
+    for character, was_quoted in zip(value, quoted):
+        if character in '\0\r\n':
+            return False
+        if was_quoted:
+            if character in '$`':
+                return False
+        elif character in _DYNAMIC:
+            return False
+    return True
+
+
+def executable_target(command: str) -> ExecutableTarget:
+    """Resolve the executable a check starts with, including one static ``cd``.
+
+    ``cd frontend && ./check.sh`` is resolved to ``./check.sh`` with
+    ``directory='frontend'``. Only one literal relative ``cd`` directory and an
+    unquoted ``&&`` are recognized, even when the delimiter touches adjacent
+    words. Dynamic, option-bearing, absolute or traversal directories, repeated
+    ``cd`` and every other shell control form are rejected rather than
+    evaluated. The command itself is never run.
+    """
+    if not isinstance(command, str):
+        raise CheckCommandError('malformed-quoting', 'declared check command must be a string')
+    try:
+        words = _lex_words(command, split_and=True)
+    except ValueError as error:
+        raise CheckCommandError('malformed-quoting',
+                                'malformed quoting in declared check command') from error
+    index = _skip_assignment_prefixes(words, 0)
+    if index >= len(words):
+        raise CheckCommandError('empty' if not words else 'assignment-only',
+                                'declared check command has no executable')
+    executable, _quoted = words[index]
+    if not executable:
+        raise CheckCommandError('empty', 'declared check command has an empty executable')
+    if executable != 'cd':
+        return ExecutableTarget(executable)
+    if index + 2 >= len(words):
+        raise CheckCommandError('unsupported-shell',
+                                'declared check uses an unsupported shell form')
+    directory, directory_quoted = words[index + 1]
+    separator, separator_quoted = words[index + 2]
+    if (separator != '&&' or any(separator_quoted)
+            or not _static_directory(directory, directory_quoted)):
+        raise CheckCommandError('unsupported-shell',
+                                'declared check uses an unsupported shell form')
+    target_index = _skip_assignment_prefixes(words, index + 3)
+    if target_index >= len(words):
+        raise CheckCommandError('assignment-only',
+                                'declared check command has no executable')
+    target, _target_quoted = words[target_index]
+    if not target:
+        raise CheckCommandError('empty', 'declared check command has an empty executable')
+    if target in ('cd', '&&'):
+        raise CheckCommandError('unsupported-shell',
+                                'declared check uses an unsupported shell form')
+    return ExecutableTarget(target, directory)
 
 
 def first_executable(command: str) -> str:
@@ -156,11 +255,11 @@ def first_executable(command: str) -> str:
     except ValueError as error:
         raise CheckCommandError('malformed-quoting',
                                 'malformed quoting in declared check command') from error
-    for value, quoted in words:
-        if not value:
-            raise CheckCommandError('empty', 'declared check command has an empty executable')
-        if _is_assignment_prefix(value, quoted):
-            continue
-        return value
-    raise CheckCommandError('empty' if not words else 'assignment-only',
-                            'declared check command has no executable')
+    index = _skip_assignment_prefixes(words, 0)
+    if index >= len(words):
+        raise CheckCommandError('empty' if not words else 'assignment-only',
+                                'declared check command has no executable')
+    value, _quoted = words[index]
+    if not value:
+        raise CheckCommandError('empty', 'declared check command has an empty executable')
+    return value

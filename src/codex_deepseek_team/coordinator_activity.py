@@ -1,9 +1,7 @@
 """Bounded classification of coordinator activity for the lifecycle hooks.
 
 Two independent decisions live here so ``coordinator_hooks`` stays a thin
-adapter over the coordination ledger.  The module imports only
-:mod:`scope_matching`; ledger identity and persistence remain with the hook and
-the existing coordination helpers.
+adapter over the coordination ledger.  The coordination ledger supplies dependency readiness and owns persistence.
 
 ``classify_inspection``
     Classify a read-only tool call:
@@ -518,4 +516,12 @@ def mutation_authorizers(root, task, path, *, protected_kinds, worker_write_kind
             allowed.append(item)
         elif issue:
             problems.append(issue)
-    return allowed, (problems[0] if problems and not allowed else None)
+    if not allowed:
+        return [], problems[0] if problems else None
+    from . import coordination
+    blockers = coordination.dependency_blockers(task)
+    eligible = [item for item in allowed if item['id'] not in blockers]
+    if eligible:
+        return eligible, None
+    first = allowed[0]['id']
+    return [], coordination.dependency_gate_message(first, blockers[first])

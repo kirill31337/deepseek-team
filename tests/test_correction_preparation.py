@@ -1,11 +1,14 @@
 """Linked corrections remain valid after provider-free preparation of a succeeded job."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
+import sys
 from unittest import mock
 
-from codex_deepseek_team import (activation, coordination, project, settings,
-                                 workspace, workspace_lifecycle)
+from codex_deepseek_team import (activation, coordination, delegation_cli, project,
+                                 settings, workspace, workspace_lifecycle)
 from tests.test_workspace_lifecycle import LifecycleFixture
 
 
@@ -83,6 +86,25 @@ class CorrectionPreparationTests(LifecycleFixture):
             return set()
         return {path.name for path in directory.iterdir() if len(path.name) == 32}
 
+    def workspace_cli(self, *arguments):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return delegation_cli.main(['workspace', *arguments,
+                                        '--state-dir', str(self.state)])
+
+    def fail_preparation(self, copy):
+        return workspace.prepare(
+            copy, [sys.executable, '-c', 'raise SystemExit(78)'])
+
+    def prepare_after_failure(self, copy, *command):
+        return self.workspace_cli('prepare', copy.id, '--resume-after-failure',
+                                  '--', *(command or ('true',)))
+
+    def assert_same_owner(self, copy, before):
+        lease = workspace_lifecycle.read(copy)
+        self.assertEqual(lease['owner'], before['owner'])
+        self.assertEqual(lease['generation'], before['generation'])
+
     def assert_plan_refused(self, task_id, assignment_id, copy, *, code=64):
         ledger = coordination._task_path(self.source, task_id).read_bytes()
         files = self.workspace_files(copy)
@@ -124,6 +146,10 @@ class CorrectionPreparationTests(LifecycleFixture):
         self.assertEqual(copy.metadata['status'], 'succeeded')
         self.assertEqual(copy.metadata['job_id'], job_id)
         self.assertEqual(copy.metadata['work_inode'], inode)
+        # Older clean-preparation records may predate terminal identity fields.
+        copy.metadata.pop('error_kind', None)
+        copy.metadata.pop('exit_code', None)
+        copy.save()
 
         reference = {'task_id': task['id'], 'assignment_id': assignment}
         record = copy.directory / 'record.json'
@@ -166,9 +192,10 @@ class CorrectionPreparationTests(LifecycleFixture):
                                      operation='preparation')
                 copy.save()
 
-    def test_newer_execution_is_refused(self):
+    def test_later_execution_after_recovered_preparation_is_refused(self):
         task, assignment, copy = self.reviewed_execution()
-        self.assertEqual(workspace.prepare(copy, ['true']), 0)
+        self.assertEqual(self.fail_preparation(copy), 78)
+        self.assertEqual(self.prepare_after_failure(copy), 0)
         execution_attempt = self.row(task['id'], assignment)['attempt_id']
         with copy.lock(recover=True):
             copy.begin('execution')
@@ -198,6 +225,107 @@ class CorrectionPreparationTests(LifecycleFixture):
         task, assignment, copy = self.reviewed_execution()
         self.assertEqual(workspace.prepare(copy, ['false']), 1)
         self.assert_plan_refused(task['id'], assignment, copy)
+
+    def test_same_owner_resume_after_failed_preparations_plans_same_correction(self):
+        task, assignment, copy = self.reviewed_execution()
+        execution_attempt = self.row(task['id'], assignment)['attempt_id']
+        initial = workspace_lifecycle.read(copy)
+        job_id = initial['job_id']
+        inode = copy.path.stat().st_ino
+        binding = initial['binding']
+
+        self.assertEqual(self.fail_preparation(copy), 78)
+        first_failure = workspace_lifecycle.read(copy)['attempts'][-1]
+        self.assertEqual((first_failure['operation'], first_failure['status'],
+                          first_failure['exit_code']),
+                         ('preparation', 'failed', 78))
+
+        self.assertEqual(self.workspace_cli('recover', copy.id, '--json'), 0)
+        self.assert_same_owner(copy, initial)
+        self.assertEqual(self.prepare_after_failure(
+            copy, sys.executable, '-c', 'raise SystemExit(78)'), 78)
+        second_failure = workspace_lifecycle.read(copy)['attempts'][-1]
+        self.assertEqual((second_failure['operation'], second_failure['status'],
+                          second_failure['exit_code']),
+                         ('preparation', 'failed', 78))
+
+        self.assertEqual(self.workspace_cli('recover', copy.id, '--json'), 0)
+        self.assert_same_owner(copy, initial)
+        self.assertEqual(self.prepare_after_failure(copy), 0)
+        lease = workspace_lifecycle.read(copy)
+        self.assertEqual([(entry['operation'], entry['status'])
+                          for entry in lease['attempts']],
+                         [('execution', 'succeeded'), ('preparation', 'failed'),
+                          ('preparation', 'failed'),
+                          ('preparation', 'succeeded')])
+        self.assertEqual(lease['attempts'][1], first_failure)
+        self.assertEqual(lease['attempts'][2], second_failure)
+        self.assertEqual(lease['attempts'][0]['id'], execution_attempt)
+        self.assertEqual(lease['attempts'][-1]['generation'], lease['generation'])
+        self.assert_same_owner(copy, initial)
+
+        reference = {'task_id': task['id'], 'assignment_id': assignment}
+        record = copy.directory / 'record.json'
+        lease_file = copy.directory / 'lease.json'
+        record_before, lease_before = record.read_bytes(), lease_file.read_bytes()
+        workspaces = self.workspace_ids()
+        with mock.patch.object(workspace, 'create',
+                               side_effect=AssertionError('correction allocated a new copy')):
+            planned = coordination.plan_task(
+                self.source, task['id'], self.correction_plan(task['id'], reference))
+
+        correction = next(row for row in planned['assignments']
+                          if row['deliverable_id'] == 'fix-correction')
+        self.assertEqual(correction['correction_of'], reference)
+        resolved = coordination.resolve_correction_workspace(
+            self.source, task['id'], correction['id'])
+        self.assertEqual(resolved.id, copy.id)
+        self.assertEqual(workspace_lifecycle.read(resolved)['job_id'], job_id)
+        self.assertEqual(resolved.path.stat().st_ino, inode)
+        self.assertEqual(record.read_bytes(), record_before)
+        self.assertEqual(lease_file.read_bytes(), lease_before)
+        self.assertEqual(self.workspace_ids(), workspaces)
+        predecessor = self.row(task['id'], assignment)
+        self.assertEqual(predecessor['attempt_id'], execution_attempt)
+        self.assertEqual(predecessor['job_id'], job_id)
+        self.assertEqual(workspace_lifecycle.read(copy)['binding'], binding)
+        self.assertEqual(copy.path.stat().st_ino, inode)
+
+    def test_preparation_failure_after_success_is_refused(self):
+        task, assignment, copy = self.reviewed_execution()
+        self.assertEqual(workspace.prepare(copy, ['true']), 0)
+        self.assertEqual(self.prepare_after_failure(
+            copy, sys.executable, '-c', 'raise SystemExit(9)'), 9)
+        self.assert_plan_refused(task['id'], assignment, copy)
+
+    def test_recovered_preparation_history_must_match_record_identity(self):
+        cases = (
+            ('latest', {'id': 'e' * 32}),
+            ('latest', {'status': 'failed'}),
+            ('latest', {'error_kind': 'preparation'}),
+            ('latest', {'exit_code': 78}),
+            ('latest', {'exit_code': False}),
+            ('failure', {'exit_code': 0}),
+            ('record', {'status': 'failed'}),
+            ('record', {'error_kind': 'preparation'}),
+            ('record', {'exit_code': 78}),
+            ('record', {'exit_code': 0.0}),
+        )
+        for target, changes in cases:
+            with self.subTest(target=target, changes=changes):
+                task, assignment, copy = self.reviewed_execution()
+                self.assertEqual(self.fail_preparation(copy), 78)
+                self.assertEqual(self.prepare_after_failure(copy), 0)
+                copy = workspace.load(self.state, copy.id)
+                lease = workspace_lifecycle.read(copy)
+                if target == 'record':
+                    copy.metadata.update(changes)
+                    copy.save()
+                else:
+                    attempt = lease['attempts'][-1 if target == 'latest' else -2]
+                    attempt.update(changes)
+                    workspace_lifecycle.write(copy, lease)
+                self.assert_plan_refused(task['id'], assignment, copy)
 
     def test_running_preparation_is_refused(self):
         task, assignment, copy = self.reviewed_execution()

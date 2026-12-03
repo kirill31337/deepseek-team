@@ -92,6 +92,7 @@ def acquire(args, api, *, policy=None, root=None):
                 row = coordination._assignment(task, args.coord_assignment)
                 item = coordination.assignment_deliverable(task, args.coord_assignment)
                 coordination._check_assignment_access(root, task, item)
+                coordination._raise_if_dependencies_blocked(task, item, row)
                 resuming = getattr(args, 'resume_after_failure', False)
                 if (row['status'] != 'planned'
                         and not (resuming and row['status'] in ('failed', 'running'))
@@ -101,6 +102,10 @@ def acquire(args, api, *, policy=None, root=None):
                     RoutingService(root).validate_start(item['routing']['decision_id'],
                         already_running=(resuming or started) and row['status'] == 'running',
                         access=coordination._effective_task_access(task, current))
+        except coordination.DependencyBlocked:
+            # Managed admission treats the ordering refusal as retryable and
+            # must not convert it into a preparation or runner failure here.
+            raise
         except (settings.SettingsError, coordination.CoordinationError, RoutingError,
                 state_storage.StorageError) as error:
             raise api.WorkerError(getattr(error, 'code', 78), str(error)) from None
@@ -128,6 +133,8 @@ def acquire(args, api, *, policy=None, root=None):
                 reservation = coordination.register_launch_reservation(
                     root, task_id, args.coord_assignment,
                     resume=bool(getattr(args, 'resume_after_failure', False)))
+            except coordination.DependencyBlocked:
+                raise
             except coordination.CoordinationError as error:
                 raise api.WorkerError(error.code, str(error)) from None
             args.launch_reservation = reservation
@@ -155,10 +162,13 @@ def acquire(args, api, *, policy=None, root=None):
                     root, task_id, args.coord_assignment, reservation)
             except (coordination.CoordinationError, OSError):
                 pass
+            args.launch_reservation = None
         try:
             queue_state('cancelled' if isinstance(error, KeyboardInterrupt) else 'blocked')
         except (coordination.CoordinationError, OSError):
             pass
+        if isinstance(error, coordination.DependencyBlocked):
+            raise api.WorkerError(error.code, str(error)) from None
         raise
 
 

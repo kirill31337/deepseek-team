@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack, nullcontext
 import fcntl
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 import math
@@ -112,6 +113,14 @@ class CoordinationError(Exception):
         self.constraint_code = constraint_code
         self.problems = list(problems or [])
         super().__init__(message)
+
+
+class DependencyBlocked(CoordinationError):
+    """A retryable ordering refusal; it is not worker or environment failure."""
+
+    def __init__(self, message: str, blockers: list[dict]):
+        self.blockers = [dict(row) for row in blockers]
+        super().__init__(message, 75, problems=self.blockers)
 
 
 def _state_root() -> Path:
@@ -334,6 +343,165 @@ def _current_cancellation(task, item):
     return (isinstance(result, dict)
             and isinstance(result.get('evidence'), str)
             and bool(result['evidence'].strip()))
+
+
+_ACCEPTED_WORKER_DISPOSITIONS = {'incorporated', 'reproduced'}
+_DEPENDENCY_OUTCOME_REASONS = {
+    'rework': 'rework',
+    'rejected': 'rejected',
+    'cancelled': 'cancelled',
+}
+
+
+def _is_deliverable_dependency(dependency):
+    """One ordering edge is exactly ``kind=deliverable`` with a non-empty id."""
+    return (isinstance(dependency, dict)
+            and dependency.get('kind') == 'deliverable'
+            and isinstance(dependency.get('value'), str)
+            and bool(dependency.get('value').strip()))
+
+
+def _deliverable_dependency_ids(item):
+    """Return only explicit ``kind=deliverable`` ordering references."""
+    rows = item.get('dependencies')
+    if not isinstance(rows, list):
+        return []
+    found = []
+    for dependency in rows:
+        if not _is_deliverable_dependency(dependency):
+            continue
+        value = dependency['value']
+        if value not in found:
+            found.append(value)
+    return found
+
+
+def _coordinator_acceptance_reason(item):
+    if 'result_invalidated_at' in item:
+        return 'stale'
+    result = item.get('result')
+    if not isinstance(result, dict):
+        return 'pending'
+    outcome = result.get('outcome')
+    if outcome == 'accepted':
+        evidence = result.get('evidence')
+        return None if isinstance(evidence, str) and evidence.strip() else 'pending'
+    return _DEPENDENCY_OUTCOME_REASONS.get(outcome, 'pending')
+
+
+def _cancelled_or_discarded(row):
+    if row.get('error_kind') == 'cancelled' or row.get('failure_stage') == 'before_start':
+        return True
+    for key in ('job_finalization', 'job_finalization_request'):
+        finalization = row.get(key)
+        if (isinstance(finalization, dict)
+                and (finalization.get('cancelled') is True
+                     or finalization.get('discarded') is True
+                     or finalization.get('discard_result') is True)):
+            return True
+    return False
+
+
+def _worker_acceptance_reason(item, row):
+    if row is None:
+        return 'pending'
+    if _cancelled_or_discarded(row):
+        return 'cancelled'
+    if 'result_invalidated_at' in item:
+        return 'stale'
+    if row.get('status') not in ('succeeded', 'failed'):
+        return 'pending'
+    disposition = row.get('disposition')
+    if not isinstance(disposition, dict):
+        return 'pending'
+    kind = disposition.get('kind')
+    evidence = disposition.get('evidence')
+    reviewed = isinstance(evidence, str) and bool(evidence.strip())
+    if kind in _ACCEPTED_WORKER_DISPOSITIONS:
+        return None if reviewed else 'pending'
+    if kind == 'needs-rework':
+        return 'rework'
+    if kind == 'rejected':
+        return 'rejected'
+    return 'pending'
+
+
+def _assignment_index(task):
+    index = {}
+    for row in task.get('assignments', []) or []:
+        if isinstance(row, dict) and isinstance(row.get('deliverable_id'), str):
+            index[row['deliverable_id']] = row
+    return index
+
+
+def _acceptance_reason(item, row):
+    if item.get('executor') in ('coordinator', 'native-agent'):
+        return _coordinator_acceptance_reason(item)
+    return _worker_acceptance_reason(item, row)
+
+
+def _dependency_blockers_for_item(item, deliverables, assignments):
+    blockers = []
+    for dependency_id in _deliverable_dependency_ids(item):
+        dependency = deliverables.get(dependency_id)
+        reason = ('missing' if dependency is None else
+                  _acceptance_reason(dependency, assignments.get(dependency_id)) or 'accepted')
+        if reason != 'accepted':
+            blockers.append({'deliverable_id': dependency_id, 'reason': reason})
+    return blockers
+
+
+def dependency_blockers(task):
+    """Derive current consumer -> direct blockers without mutating the ledger.
+
+    A dependency edge controls ordering only. It never widens access or writes
+    materialization authority; the independent access and scope checks still
+    decide whether an executor may run.
+    """
+    items = [item for item in task.get('deliverables', []) or []
+             if isinstance(item, dict) and isinstance(item.get('id'), str)]
+    edges = [item for item in items if _deliverable_dependency_ids(item)]
+    if not edges:
+        return {}
+    deliverables = {item['id']: item for item in items}
+    assignments = _assignment_index(task)
+    blocked = {}
+    for item in edges:
+        blockers = _dependency_blockers_for_item(item, deliverables, assignments)
+        if blockers:
+            blocked[item['id']] = blockers
+    return blocked
+
+
+def dependency_gate_message(consumer_id, blockers):
+    reasons = ', '.join(
+        f"{row['deliverable_id']} ({row['reason']})" for row in blockers)
+    return (f'Dependency order gate: {consumer_id} is blocked_by {reasons}. '
+            'Wait for a current accepted coordinator/native result or a reviewed '
+            'incorporated/reproduced worker result, then retry. Ordering does not '
+            'grant access or materialization authority.')
+
+
+def _raise_if_dependencies_blocked(task, item, row=None):
+    reservation = row.get('launch_reservation') if row else None
+    if isinstance(reservation, dict) and reservation.get('dependencies_admitted') is True:
+        return
+    if not _deliverable_dependency_ids(item):
+        return
+    deliverables = {entry['id']: entry for entry in task.get('deliverables', []) or []
+                    if isinstance(entry, dict) and isinstance(entry.get('id'), str)}
+    blockers = _dependency_blockers_for_item(
+        item, deliverables, _assignment_index(task))
+    if blockers:
+        raise DependencyBlocked(
+            dependency_gate_message(item.get('id'), blockers), blockers)
+
+
+def status_payload(task):
+    """Return a status view with derived blockers that are never persisted."""
+    payload = dict(task)
+    payload['blocked_by'] = dependency_blockers(task)
+    return payload
 
 
 def completion_issues(task):
@@ -700,15 +868,22 @@ def _validate_deliverable(raw, index: int):
                         f'{prefix}Each dependency must be an object.'))
                     continue
                 dependency_kind = entry.get('kind')
-                if dependency_kind not in ('command', 'path'):
+                if dependency_kind not in ('command', 'path', 'deliverable'):
                     problems.append(_problem(
                         deliverable_id, 'dependencies.kind', 'invalid_enum',
-                        f'{prefix}Dependencies must use kind=command or kind=path.'))
+                        f'{prefix}Dependencies must use kind=command, kind=path or '
+                        'kind=deliverable.'))
                 dependency_value = entry.get('value')
                 if not isinstance(dependency_value, str) or not dependency_value:
                     problems.append(_problem(
                         deliverable_id, 'dependencies.value', 'invalid_type',
                         f'{prefix}Dependency values must be non-empty strings.'))
+                elif (dependency_kind == 'deliverable'
+                      and not _DELIVERABLE_ID.fullmatch(dependency_value)):
+                    problems.append(_problem(
+                        deliverable_id, 'dependencies.value', 'invalid_value',
+                        f'{prefix}Deliverable dependency values must be deliverable ids; '
+                        'expected 1-80 letters, digits, dot, dash or underscore.'))
 
     if 'features' in raw:
         features = raw['features']
@@ -816,6 +991,45 @@ def _validate_plan_payload(plan):
     return deliverables, problems
 
 
+def _plan_graph_problems(deliverables: list[dict]) -> list[dict]:
+    """Validate task-local deliverable references over the whole candidate plan.
+
+    Started deliverables must be resubmitted on revision, so the candidate list
+    is the complete graph. ``TopologicalSorter.prepare()`` detects cycles without
+    recursion, including long chains.
+    """
+    identifiers = {item['id'] for item in deliverables}
+    problems = []
+    sorter = TopologicalSorter()
+    for item in deliverables:
+        item_id = item['id']
+        predecessors = []
+        for target in _deliverable_dependency_ids(item):
+            if target == item_id:
+                problems.append(_problem(
+                    item_id, 'dependencies', 'self_reference',
+                    f'{item_id}: a deliverable cannot depend on itself.'))
+            elif target not in identifiers:
+                problems.append(_problem(
+                    item_id, 'dependencies', 'unknown_reference',
+                    f"{item_id}: deliverable dependency '{target}' is not in the "
+                    'candidate plan; register that deliverable in the same plan or '
+                    'remove the reference.'))
+            else:
+                predecessors.append(target)
+        sorter.add(item_id, *predecessors)
+    try:
+        sorter.prepare()
+    except CycleError as error:
+        cycle = error.args[1]
+        lead = cycle[0]
+        rendered = ' -> '.join(cycle)
+        problems.append(_problem(
+            lead, 'dependencies', 'cycle',
+            f'{lead}: deliverable dependency cycle: {rendered}.'))
+    return problems
+
+
 def _definition(item):
     definition = {key: item[key] for key in ('id', 'kind', 'scope', 'acceptance',
                                              'dependencies', 'checks', 'features')}
@@ -848,15 +1062,28 @@ def _task_belongs_to(task, root: Path) -> bool:
     return project == Path(os.path.realpath(str(root)))
 
 
+def _successful_preparation(record):
+    # Older successful records can omit the exit code. If present it must
+    # agree with the terminal status, including its JSON type.
+    code = record.get('exit_code', 0)
+    return (record.get('operation') == 'preparation'
+            and record.get('status') == 'succeeded'
+            and record.get('error_kind') is None
+            and type(code) is int and code == 0)
+
+
 def _authoritative_successful_execution(copy, lease, attempt_id):
     """Keep execution identity authoritative across terminal preparation attempts.
 
     ``workspace.prepare`` is a provider-free operation on the same logical job and
     updates ``record.json`` to its own attempt. It must not make a succeeded
     execution look stale. Accept only a succeeded execution with no later
-    execution, followed by a nonempty chain of completed successful preparations
-    whose final attempt is exactly the persisted latest operation. Any pending,
-    running, failed or unknown operation in that chain remains invalid.
+    execution, followed by terminal preparation history whose final attempt is
+    exactly the persisted latest operation. The final preparation must have
+    succeeded and match ``record.json``; earlier terminal failures remain in
+    history and are repaired only by that success. Any pending, running,
+    interrupted or unknown operation, failed tail or later execution remains
+    invalid.
     """
     attempts = lease.get('attempts', [])
     matches = [index for index, entry in enumerate(attempts)
@@ -872,15 +1099,18 @@ def _authoritative_successful_execution(copy, lease, attempt_id):
     later = attempts[execution_index + 1:]
     if not later:
         return copy.metadata.get('attempt_id') in (None, attempt_id)
-    if any(entry.get('operation') != 'preparation' or entry.get('status') != 'succeeded'
-           for entry in later):
-        return False
-    count = copy.metadata.get('attempt')
-    if type(count) is not int or count != len(attempts):
-        return False
-    return (copy.metadata.get('attempt_id') == later[-1].get('id')
-            and copy.metadata.get('operation') == 'preparation'
-            and copy.metadata.get('status') == 'succeeded')
+    for entry in later[:-1]:
+        if _successful_preparation(entry):
+            continue
+        code = entry.get('exit_code')
+        if (entry.get('operation') != 'preparation' or entry.get('status') != 'failed'
+                or entry.get('error_kind') != 'preparation' or type(code) is not int or code == 0):
+            return False
+    record = copy.metadata
+    count = record.get('attempt')
+    return (type(count) is int and count == len(attempts)
+            and record.get('attempt_id') == later[-1].get('id')
+            and _successful_preparation(later[-1]) and _successful_preparation(record))
 
 
 def _correction_workspace(root: Path, task: dict, reference: dict, *,
@@ -1900,6 +2130,7 @@ def validate_assignment_start(root: Path, task_id: str, assignment_id: str, *,
     if row.get('job_finalization_request'):
         raise CoordinationError('Logical job has a pending finalization intent; finish or explicitly cancel it before execution.', 73)
     item = assignment_deliverable(task, assignment_id)
+    _raise_if_dependencies_blocked(task, item, row)
     if item.get('correction_of') is not None:
         return resolve_correction_workspace(
             root, task_id, assignment_id, explicit_workspace=explicit_workspace)
@@ -2289,6 +2520,11 @@ def plan_task(root: Path, task_id: str, plan: dict) -> dict:
         revision_problems = _started_definition_revision_problems(task, deliverables)
         if revision_problems:
             _problems_error(revision_problems)
+        graph_problems = _plan_graph_problems(deliverables)
+        if graph_problems:
+            # Reject the whole revision before routing or any ledger write so an
+            # invalid graph cannot leave partial state behind.
+            _problems_error(graph_problems)
         if classification == "substantial" and task['policy'].get('delegation_level') == 'auto':
             # Reject an explicit executor bypass before any durable ledger record
             # or routing decision exists for this revision. Started deliverables
@@ -2586,7 +2822,7 @@ def register_launch_reservation(root: Path, task_id: str, assignment_id: str, *,
     with _lock(root):
         task = load_task(root, task_id)
         row = _assignment(task, assignment_id)
-        assignment_deliverable(task, assignment_id)
+        item = assignment_deliverable(task, assignment_id)
         if task.get('status') in ('completed', 'closed'):
             raise CoordinationError('Coordination task is already terminal; no launch is permitted.', 78)
         if row.get('job_finalization_request') or row.get('job_finalization'):
@@ -2599,6 +2835,7 @@ def register_launch_reservation(root: Path, task_id: str, assignment_id: str, *,
             raise CoordinationError('Assignment is already terminal; no launch is permitted.', 78)
         if row.get('status') != 'planned' and not resume:
             raise CoordinationError('Only an explicit resume may launch a failed/running assignment.', 75)
+        _raise_if_dependencies_blocked(task, item)
         previous = row.get('launch_reservation')
         if previous is not None and not _valid_launch_reservation(previous):
             raise _launch_refusal(
@@ -2627,6 +2864,8 @@ def register_launch_reservation(root: Path, task_id: str, assignment_id: str, *,
                        'token': uuid.uuid4().hex,
                        'generation': except_generation, 'owner': owner,
                        'created_at': now}
+        if _deliverable_dependency_ids(item):
+            reservation['dependencies_admitted'] = False
         if row.get('status') != 'planned':
             # An explicit resume of an already-started or previously failed job
             # keeps its history byte-for-byte unless that resume actually starts
@@ -2669,6 +2908,8 @@ def _validate_launch_reservation_locked(task, row, reservation):
         raise _launch_refusal('Launch generation changed; stop any stale waiter and launch again.')
     if row.get('status') not in ('planned', 'failed', 'running'):
         raise CoordinationError('Assignment is already terminal; no launch is permitted.', 78)
+    item = assignment_deliverable(task, row.get('id'))
+    _raise_if_dependencies_blocked(task, item, row)
     return row
 
 
@@ -2703,18 +2944,20 @@ def begin_launch_allocation(root: Path, task_id: str, assignment_id: str,
         task = load_task(root, task_id)
         row = _assignment(task, assignment_id)
         _validate_launch_reservation_locked(task, row, reservation)
-        if row.get('launch_phase') == LAUNCH_PHASE_ALLOCATION:
-            return task
-        if row.get('launch_phase') is not None:
+        if row.get('launch_phase') not in (None, LAUNCH_PHASE_ALLOCATION):
             raise CoordinationError('Launch phase is not preallocation; no copy may be created.', 75)
-        if _cancel_touched_reason(row):
-            # Allocation already happened (for example, an explicit resume of a
-            # retained copy). C5 is already closed by that history; do not add
-            # launch bookkeeping to the protected earlier attempt.
+        current = row['launch_reservation']
+        # A resume can inherit allocation history but never the previous
+        # launch's acceptance. Admit this reservation while holding the lock.
+        first_allocation = not _cancel_touched_reason(row)
+        if not first_allocation and current.get('dependencies_admitted') is not False:
             return task
         now = time.time()
-        row['launch_phase'] = LAUNCH_PHASE_ALLOCATION
-        row['launch_allocation_started_at'] = now
+        if 'dependencies_admitted' in current:
+            current['dependencies_admitted'] = True
+        if first_allocation:
+            row['launch_phase'] = LAUNCH_PHASE_ALLOCATION
+            row['launch_allocation_started_at'] = now
         task['updated_at'] = now
         _atomic(_task_path(root, task_id), task)
         return task
@@ -2738,7 +2981,8 @@ def release_launch_reservation(root: Path, task_id: str, assignment_id: str,
             unchanged = (row.get('status') == snapshot.get('status')
                          and row.get('attempt_id') == snapshot.get('attempt_id')
                          and row.get('started_at') == snapshot.get('started_at'))
-            if unchanged and row.get('launch_phase') != LAUNCH_PHASE_ALLOCATION:
+            if unchanged and (row.get('launch_phase') != LAUNCH_PHASE_ALLOCATION
+                              or current.get('dependencies_admitted') is False):
                 row.pop('launch_reservation', None)
                 if snapshot.get('generation_present'):
                     row['launch_generation'] = snapshot.get('generation')
@@ -3413,6 +3657,7 @@ def assignment_started(root: Path, task_id: str, assignment_id: str,
         if row.get('job_finalization_request'):
             raise CoordinationError('Logical job has a pending finalization intent; execution cannot start.', 73)
         _check_assignment_access(root, task, item)
+        _raise_if_dependencies_blocked(task, item, row)
 
         copy = None
         if has_workspace:
@@ -4073,11 +4318,20 @@ def _use_result(root: Path, task_id: str, assignment_id: str,
         frozen = bool(row.get('job_finalization') or row.get('job_finalization_request') or _finalized_assessment)
         if frozen and (disposition != (row.get('disposition') or {}).get('kind') or rework is not None):
             raise CoordinationError('Final job disposition is immutable; append a quality assessment with its original disposition.', 73)
+        cancelled_finalization = _cancelled_or_discarded(row)
+        if disposition in _ACCEPTED_WORKER_DISPOSITIONS and cancelled_finalization:
+            raise CoordinationError('A cancelled or discarded job cannot be accepted.', 73)
         item = assignment_deliverable(task, assignment_id)
         context = _outcome_context(task, row, item, disposition, quality=quality)
         if not frozen:
             row["disposition"] = {"kind": disposition, "evidence": evidence[:2000],
                                   "at": time.time()}
+        if (not frozen or (disposition in _ACCEPTED_WORKER_DISPOSITIONS
+                           and not cancelled_finalization)):
+            # A fresh review supersedes the stale marker. Historical mutation
+            # events, dispositions, quality assessments and prior evidence remain
+            # in the ledger; a finalized job keeps its original disposition.
+            item.pop('result_invalidated_at', None)
         if disposition == 'needs-rework' and row.get('job_finalization_request'):
             row.setdefault('job_lifecycle_events', []).append({
                 'event': 'finalization-aborted-for-rework', 'at': time.time(),
@@ -4331,6 +4585,8 @@ def observe_coordinator_result(root: Path, task_id: str, deliverable_id: str,
         item = next((item for item in task['deliverables'] if item['id'] == deliverable_id), None)
         if item is None or item['executor'] not in ('coordinator', 'native-agent') or not item.get('features'):
             raise CoordinationError('Result requires a planned coordinator or native-agent deliverable with original features.', 64)
+        if outcome == 'accepted':
+            _raise_if_dependencies_blocked(task, item)
         if item['executor'] == 'coordinator':
             decision_id = (item.get('routing') or {}).get('decision_id')
             _queue_feedback(task, item, action='coordinator', outcome=outcome, cost_usd=cost_usd,
@@ -4385,8 +4641,18 @@ def record_coordinator_event(root: Path, task_id: str, kind: str,
             "kind": kind, "paths": list(paths or []), "at": now,
         })
         if kind == 'mutation_requested':
+            reviewed_ids = {item.get('id') for item in task.get('deliverables', [])
+                            if isinstance(item, dict) and isinstance(item.get('result'), dict)}
+            reviewed_ids.update(row.get('deliverable_id')
+                                for row in task.get('assignments', []) or []
+                                if isinstance(row, dict)
+                                and isinstance(row.get('disposition'), dict))
             for item in task.get('deliverables', []):
-                if (item.get('executor') in ('coordinator', 'native-agent')
+                if not isinstance(item, dict):
+                    continue
+                reviewed = (item.get('executor') in ('coordinator', 'native-agent')
+                            or item.get('id') in reviewed_ids)
+                if (reviewed
                         and _mutation_touches_scope(root, paths, item.get('scope', []))):
                     item['result_invalidated_at'] = now
             if task.get('status') == 'completed':
@@ -4513,6 +4779,7 @@ def authorize_native_dispatch(root: Path, task_id: str, deliverable_id: str,
         if task.get('status') in ('completed', 'closed'):
             raise CoordinationError(
                 f"Coordination task is already {task.get('status')}; no native dispatch is authorized.", 64)
+        _raise_if_dependencies_blocked(task, item)
         issues = validate_task(root, task_id)
         if issues:
             raise CoordinationError('Native dispatch distribution is noncompliant: ' + '; '.join(issues), 78)
@@ -4545,18 +4812,26 @@ def assignment_deliverable(task: dict, assignment_id: str) -> dict:
     raise CoordinationError('Assignment deliverable is missing.', 64)
 
 
-def _command_available(copy, token: str, environment: dict | None = None) -> bool:
+def _command_available(copy, token: str, environment: dict | None = None,
+                       directory: str | None = None) -> bool:
+    base = copy.path / directory if directory is not None else copy.path
+    if directory is not None:
+        try:
+            if not base.is_dir():
+                return False
+        except OSError:
+            return False
     if token.startswith('./') or '/' in token:
-        path = (copy.path / token).resolve() if not Path(token).is_absolute() else Path(token)
+        path = base / token
         try:
             return path.is_file() and os.access(path, os.X_OK)
         except OSError:
             return False
-    search = os.pathsep.join([
-        str(copy.path / '.venv/bin'),
-        str(copy.path / 'node_modules/.bin'),
-        (os.environ if environment is None else environment).get('PATH', ''),
-    ])
+    path_value = (os.environ if environment is None else environment).get('PATH', '')
+    if directory is not None:
+        path_value = os.pathsep.join(str(base / entry) for entry in path_value.split(os.pathsep))
+    search = os.pathsep.join([str(copy.path / '.venv/bin'),
+                              str(copy.path / 'node_modules/.bin'), path_value])
     return shutil.which(token, path=search) is not None
 
 
@@ -4566,6 +4841,7 @@ def ensure_assignment_ready(root: Path, task_id: str, assignment_id: str, copy,
     task = load_task(root, task_id)
     item = assignment_deliverable(task, assignment_id)
     _check_assignment_access(root, task, item)
+    _raise_if_dependencies_blocked(task, item, _assignment(task, assignment_id))
     if copy.metadata.get('base_head') != task.get('base_head'):
         record_constraint(root, task_id, item['id'], 'environment_incompatible',
                           'workspace base HEAD does not match coordination task base HEAD')
@@ -4573,6 +4849,10 @@ def ensure_assignment_ready(root: Path, task_id: str, assignment_id: str, copy,
                                 78, constraint_code='environment_incompatible')
     missing = []
     for dep in item.get('dependencies', []):
+        # Deliverable ordering was checked above. It is not a sandbox command or
+        # path dependency and must never grant materialization authority.
+        if _is_deliverable_dependency(dep):
+            continue
         if not isinstance(dep, dict) or dep.get('kind') not in ('command', 'path'):
             raise CoordinationError('Dependencies must use kind=command or kind=path.', 64)
         value = str(dep.get('value') or '')
@@ -4585,14 +4865,14 @@ def ensure_assignment_ready(root: Path, task_id: str, assignment_id: str, copy,
                 missing.append('path:' + value)
     for command in item.get('checks', []):
         try:
-            executable = verification.first_executable(command)
+            target = verification.executable_target(command)
         except verification.CheckCommandError as error:
             raise CoordinationError(
                 'Empty declared verification command.'
                 if error.reason in ('empty', 'assignment-only')
                 else 'Invalid declared verification command.', 64) from None
-        if not _command_available(copy, executable, environment):
-            missing.append('check-command:' + executable)
+        if not _command_available(copy, target.executable, environment, target.directory):
+            missing.append('check-command:' + target.executable)
     if missing:
         evidence = 'missing declared dependencies/check runtime: ' + ', '.join(sorted(set(missing)))
         record_constraint(root, task_id, item['id'], 'dependency_unavailable', evidence)
@@ -4650,6 +4930,11 @@ def summary(task: dict) -> str:
             if item['executor'] == 'native-agent':
                 text += '; reason=' + str(item.get('delegation_reason') or '')[:300]
             lines.append(text)
+    for consumer, blockers in dependency_blockers(task).items():
+        for blocker in blockers:
+            lines.append(
+                f"- dependency consumer={consumer} blocked_by={blocker['deliverable_id']} "
+                f"reason={blocker['reason']}")
     for row in routing_diagnostics(task):
         text = (f"- routing deliverable={row['id']} requested={row['requested_executor']} "
                 f"resolved={row['resolved_executor']}; "

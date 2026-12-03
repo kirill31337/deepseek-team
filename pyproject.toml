@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deepseek-team"
-version = "0.13.0"
+version = "0.14.0"
 description = "Delegate bounded coding tasks from Codex, Claude Code or Qwen (DSH) to isolated DeepSeek workers."
 readme = "README.md"
 requires-python = ">=3.11"

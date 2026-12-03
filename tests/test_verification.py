@@ -211,6 +211,43 @@ class WordLexerParityTests(unittest.TestCase):
                     verification._lex_words(command)
 
 
+class ExecutableTargetParserTests(unittest.TestCase):
+    """Static ``cd`` prefixes stop at one literal directory and a real ``&&``."""
+
+    def test_adjacent_unquoted_and_with_quoted_words_is_one_separator(self):
+        self.assertEqual(
+            verification.executable_target('cd "front end"&&"./check.sh"'),
+            verification.ExecutableTarget('./check.sh', 'front end'))
+        self.assertEqual(
+            verification.executable_target('cd frontend&&IGNORED=1 python3 -c pass'),
+            verification.ExecutableTarget('python3', 'frontend'))
+
+    def test_literal_quoted_directory_and_executable_are_preserved(self):
+        self.assertEqual(
+            verification.executable_target("cd 'front&&end' && './check.sh'"),
+            verification.ExecutableTarget('./check.sh', 'front&&end'))
+
+    def test_quoted_or_escaped_delimiter_is_not_a_separator(self):
+        for command in ('cd frontend "&&" ./check.sh',
+                        "cd frontend '&&' ./check.sh",
+                        r'cd frontend \&\& ./check.sh'):
+            with self.subTest(command=command):
+                with self.assertRaises(verification.CheckCommandError) as caught:
+                    verification.executable_target(command)
+                self.assertEqual(caught.exception.reason, 'unsupported-shell')
+
+    def test_repeated_or_non_static_cd_is_rejected(self):
+        for command in ('cd frontend && cd later && ./check.sh',
+                        'cd $DIR && ./check.sh',
+                        'cd /tmp && ./check.sh',
+                        'cd .. && ./check.sh',
+                        'cd -P frontend && ./check.sh'):
+            with self.subTest(command=command):
+                with self.assertRaises(verification.CheckCommandError) as caught:
+                    verification.executable_target(command)
+                self.assertEqual(caught.exception.reason, 'unsupported-shell')
+
+
 class HostReadinessTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='dst-verify-host-')
@@ -235,7 +272,7 @@ class HostReadinessTests(unittest.TestCase):
         settings.set_values(self.repo / settings.PROJECT_FILE,
                             delegation_level=75, access='full-access')
 
-    def _assignment(self, checks):
+    def _assignment(self, checks, dependencies=None):
         policy = settings.Policy(75, 'full-access',
                                  {'delegation_level': 'test', 'access': 'test'})
         task = coordination.open_task(self.repo, session_id='s', turn_id='t',
@@ -245,7 +282,7 @@ class HostReadinessTests(unittest.TestCase):
             'deliverables': [{
                 'id': 'd', 'kind': 'implementation', 'scope': ['a.py'],
                 'executor': 'worker', 'acceptance': ['ok'],
-                'dependencies': [], 'checks': checks,
+                'dependencies': list(dependencies or []), 'checks': checks,
             }],
         })
         copy = workspace.create(self.repo, self.state)
@@ -296,6 +333,95 @@ class HostReadinessTests(unittest.TestCase):
                 with self.assertRaises(coordination.CoordinationError) as caught:
                     coordination.ensure_assignment_ready(self.repo, task_id, assignment_id, copy)
                 self.assertEqual(caught.exception.code, 64)
+
+    def test_host_readiness_resolves_static_cd_relative_executable_without_running_it(self):
+        task_id, assignment_id, copy = self._assignment(['cd frontend && ./check.sh'])
+        frontend = copy.path / 'frontend'
+        frontend.mkdir()
+        marker = copy.directory / 'check-ran'
+        script = frontend / 'check.sh'
+        script.write_text('#!/bin/sh\ntouch %s\n' % shlex.quote(str(marker)))
+        script.chmod(0o755)
+        item = coordination.ensure_assignment_ready(
+            self.repo, task_id, assignment_id, copy)
+        self.assertEqual(item['id'], 'd')
+        self.assertFalse(marker.exists(), 'readiness executed the declared check')
+
+    def test_host_readiness_accepts_adjacent_and_and_quoted_directory(self):
+        for command, directory in (
+                ('cd frontend&&./check.sh', 'frontend'),
+                ('cd "front end"&&"./check.sh"', 'front end')):
+            with self.subTest(command=command):
+                task_id, assignment_id, copy = self._assignment([command])
+                script = copy.path / directory / 'check.sh'
+                script.parent.mkdir()
+                script.write_text('#!/bin/sh\nexit 0\n')
+                script.chmod(0o755)
+                item = coordination.ensure_assignment_ready(
+                    self.repo, task_id, assignment_id, copy)
+                self.assertEqual(item['id'], 'd')
+
+    def test_host_readiness_rejects_quoted_cd_delimiter(self):
+        for command in ('cd frontend "&&" ./check.sh',
+                        "cd frontend '&&' ./check.sh"):
+            with self.subTest(command=command):
+                task_id, assignment_id, copy = self._assignment([command])
+                (copy.path / 'frontend' / 'check.sh').mkdir(parents=True)
+                with self.assertRaises(coordination.CoordinationError) as caught:
+                    coordination.ensure_assignment_ready(
+                        self.repo, task_id, assignment_id, copy)
+                self.assertEqual(caught.exception.code, 64)
+
+    def test_host_readiness_rejects_repeated_cd_without_probing_global_cd(self):
+        task_id, assignment_id, copy = self._assignment(
+            ['cd frontend && cd later && ./check.sh'])
+        (copy.path / 'frontend').mkdir()
+        with self.assertRaises(coordination.CoordinationError) as caught:
+            coordination.ensure_assignment_ready(self.repo, task_id, assignment_id, copy)
+        self.assertEqual(caught.exception.code, 64)
+
+    def test_host_readiness_command_dependency_eval_still_requires_path(self):
+        task_id, assignment_id, copy = self._assignment(
+            [], [{'kind': 'command', 'value': 'eval'}])
+        with self.assertRaises(coordination.CoordinationError) as caught:
+            coordination.ensure_assignment_ready(
+                self.repo, task_id, assignment_id, copy, environment={'PATH': ''})
+        self.assertEqual(caught.exception.code, 78)
+        self.assertIn('command:eval', str(caught.exception))
+
+    def test_empty_path_entry_searches_selected_check_directory(self):
+        task_id, assignment_id, copy = self._assignment(['cd frontend && local-check'])
+        script = copy.path / 'frontend' / 'local-check'
+        script.parent.mkdir()
+        script.touch(mode=0o755)
+        item = coordination.ensure_assignment_ready(
+            self.repo, task_id, assignment_id, copy, environment={'PATH': ':/usr/bin'})
+        self.assertEqual(item['id'], 'd')
+
+    def test_host_readiness_rejects_static_cd_without_nested_executable(self):
+        cases = ('missing-directory', 'missing-file-after-removal', 'missing-execute-bit')
+        for case in cases:
+            with self.subTest(case=case):
+                task_id, assignment_id, copy = self._assignment(['cd frontend && ./check.sh'])
+                decoy = copy.path / 'check.sh'
+                decoy.write_text('#!/bin/sh\nexit 0\n')
+                decoy.chmod(0o755)
+                frontend = copy.path / 'frontend'
+                if case != 'missing-directory':
+                    frontend.mkdir()
+                if case == 'missing-file-after-removal':
+                    script = frontend / 'check.sh'
+                    script.write_text('#!/bin/sh\nexit 0\n')
+                    script.chmod(0o755)
+                    script.unlink()
+                elif case == 'missing-execute-bit':
+                    script = frontend / 'check.sh'
+                    script.write_text('#!/bin/sh\nexit 0\n')
+                    script.chmod(0o644)
+                with self.assertRaises(coordination.CoordinationError) as caught:
+                    coordination.ensure_assignment_ready(
+                        self.repo, task_id, assignment_id, copy)
+                self.assertIn('check-command:./check.sh', str(caught.exception))
 
 
 class SandboxDependencyProbeTests(unittest.TestCase):
@@ -365,6 +491,25 @@ class SandboxDependencyProbeTests(unittest.TestCase):
         self.assertEqual(self.probe({'dependencies': [], 'checks': ['A=1 "" python3 -c pass']}),
                          ['check-command:empty'])
 
+    def test_sandbox_probe_handles_static_cd_prefixes_conservatively(self):
+        frontend = self.work / 'front end'
+        frontend.mkdir()
+        (self.work / 'frontend').mkdir()
+        script = frontend / 'check.sh'
+        script.write_text('#!/bin/sh\n')
+        script.chmod(0o755)
+        self.assertEqual(self.probe({
+            'dependencies': [],
+            'checks': ['cd "front end"&&./check.sh']}), [])
+        self.assertEqual(self.probe({
+            'dependencies': [],
+            'checks': ['cd frontend && cd later && ./check.sh']}),
+            ['check-command:invalid'])
+        self.assertEqual(self.probe({
+            'dependencies': [],
+            'checks': ['cd frontend "&&" ./check.sh']}),
+            ['check-command:invalid'])
+
 
 class ShellScriptProbeTests(unittest.TestCase):
     """Exercise the exact probe scripts against the real POSIX shell.
@@ -428,6 +573,55 @@ class ShellScriptProbeTests(unittest.TestCase):
                          ['check-command:invalid'])
         self.assertEqual(self.probe({'dependencies': [], 'checks': ['PYTHONPATH=src']}),
                          ['check-command:empty'])
+
+    def test_static_cd_resolves_relative_executable_without_running_it(self):
+        frontend = self.work / 'frontend'
+        frontend.mkdir()
+        marker = self.work / 'check-ran'
+        script = frontend / 'check.sh'
+        script.write_text('#!/bin/sh\ntouch %s\n' % shlex.quote(str(marker)))
+        script.chmod(0o755)
+        self.assertEqual(self.probe({
+            'dependencies': [], 'checks': ['cd frontend && ./check.sh']}), [])
+        self.assertFalse(marker.exists(), 'readiness executed the declared check')
+
+    def test_static_cd_requires_nested_executable(self):
+        decoy = self.work / 'check.sh'
+        decoy.write_text('#!/bin/sh\nexit 0\n')
+        decoy.chmod(0o755)
+        frontend = self.work / 'frontend'
+        self.assertEqual(self.probe({
+            'dependencies': [], 'checks': ['cd frontend && ./check.sh']}),
+            ['check-command:./check.sh'])
+        frontend.mkdir()
+        self.assertEqual(self.probe({
+            'dependencies': [], 'checks': ['cd frontend && ./check.sh']}),
+            ['check-command:./check.sh'])
+        script = frontend / 'check.sh'
+        script.write_text('#!/bin/sh\nexit 0\n')
+        script.chmod(0o644)
+        self.assertEqual(self.probe({
+            'dependencies': [], 'checks': ['cd frontend && ./check.sh']}),
+            ['check-command:./check.sh'])
+
+    def test_static_cd_accepts_adjacent_and_and_quoted_directory(self):
+        frontend = self.work / 'front end'
+        frontend.mkdir()
+        script = frontend / 'check.sh'
+        script.write_text('#!/bin/sh\nexit 0\n')
+        script.chmod(0o755)
+        self.assertEqual(self.probe({
+            'dependencies': [], 'checks': ['cd "front end"&&./check.sh']}), [])
+
+    def test_static_cd_rejects_quoted_delimiter_and_repeated_cd(self):
+        (self.work / 'frontend').mkdir()
+        for command in ('cd frontend "&&" ./check.sh',
+                        "cd frontend '&&' ./check.sh",
+                        'cd frontend && cd later && ./check.sh'):
+            with self.subTest(command=command):
+                self.assertEqual(self.probe({
+                    'dependencies': [], 'checks': [command]}),
+                    ['check-command:invalid'])
 
 
 if __name__ == '__main__':
